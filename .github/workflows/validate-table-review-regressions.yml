@@ -1,0 +1,151 @@
+name: Table review regression validation
+
+'on':
+  push:
+    branches: [validation/20261207-table-row-normalization]
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      DO_NOT_TRACK: "1"
+      SOURCE_SHA: b781538a539f1f55c1a37ebfde7a64d8595e7926
+      SOURCE_TREE: 94a906cb90f62d19416facc910a556dfa3d7a06a
+      BASELINE_SHA: 71eb40faa7c60ddd0c0e5d4f13fdf9b7ee5ed0c7
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: b781538a539f1f55c1a37ebfde7a64d8595e7926
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Verify the exact candidate source
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+          git cat-file -e "$BASELINE_SHA^{commit}"
+          git diff --exit-code
+          mkdir -p validation-reports "$RUNNER_TEMP/unstructured-tests"
+          echo "TMPDIR=$RUNNER_TEMP/unstructured-tests" >> "$GITHUB_ENV"
+          git rev-parse HEAD HEAD^{tree} > validation-reports/source.txt
+          echo "$BASELINE_SHA" >> validation-reports/source.txt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: false
+      - name: Install repository test, DOCX collection, and lint dependencies
+        run: |
+          uv sync --locked --extra docx --group test --group lint
+          bash scripts/ci/install-system-deps.sh --packages-only libmagic-dev
+      - name: Prepare the repository-pinned language model
+        id: environment
+        run: |
+          uv run --no-sync python -c "from unstructured.nlp.tokenize import _get_nlp; nlp = _get_nlp(); print(nlp.meta['name'], nlp.meta['version'])"
+      - name: Run all seventy-two new regression cases
+        run: |
+          uv run --no-sync python -m pytest -q test_unstructured/common/test_table_review_regressions.py --junitxml=validation-reports/review-cases.xml
+          uv run --no-sync python - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          report = ET.parse("validation-reports/review-cases.xml").getroot()
+          cases = list(report.iter("testcase"))
+          assert len(cases) == 72, len(cases)
+          assert not any(case.find(tag) is not None for case in cases for tag in ("failure", "error", "skipped"))
+          print("All 72 new review regression cases ran and passed.")
+          PY
+      - name: Run common HTML, HTML partition, and chunking suites
+        if: ${{ !cancelled() && steps.environment.outcome == 'success' }}
+        run: |
+          uv run --no-sync python -m pytest -q test_unstructured/common/test_html_table.py test_unstructured/common/test_table_row_chunking.py test_unstructured/common/test_table_semantic_cells.py test_unstructured/chunking test_unstructured/partition/html -k 'not token' --disable-warnings --junitxml=validation-reports/integrated-suites.xml
+      - name: Reproduce the defects against the integrated previous production files
+        if: ${{ !cancelled() && steps.environment.outcome == 'success' }}
+        run: |
+          uv run --no-sync python - <<'PY'
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import xml.etree.ElementTree as ET
+
+          production = [
+              Path("unstructured/partition/html/transformations.py"),
+              Path("unstructured/common/html_table.py"),
+              Path("unstructured/chunking/dispatch.py"),
+          ]
+          originals = {path: path.read_bytes() for path in production}
+          test_path = Path("test_unstructured/common/test_table_review_regressions.py")
+          test_bytes = test_path.read_bytes()
+          try:
+              for path in production:
+                  path.write_bytes(subprocess.check_output(["git", "show", os.environ["BASELINE_SHA"] + ":" + path.as_posix()]))
+              result = subprocess.run([
+                  sys.executable, "-m", "pytest", "-q", str(test_path), "--tb=short",
+                  "--junitxml=validation-reports/previous-production.xml",
+              ])
+          finally:
+              for path, content in originals.items():
+                  path.write_bytes(content)
+          assert test_path.read_bytes() == test_bytes, "The regression test bytes changed"
+          subprocess.run(["git", "diff", "--exit-code"], check=True)
+          report = ET.parse("validation-reports/previous-production.xml").getroot()
+          cases = list(report.iter("testcase"))
+          failed = [case.attrib["name"] for case in cases if case.find("failure") is not None]
+          errors = list(report.iter("error"))
+          skipped = list(report.iter("skipped"))
+          assert result.returncode == 1, result.returncode
+          assert len(cases) == 72 and not errors and not skipped, (len(cases), len(errors), len(skipped))
+          core_regressions = (
+              "test_semantic_form_cell_attributes_survive_conversion_and_chunking",
+              "test_nested_inline_converter_text_survives_filtering_and_chunking",
+              "test_reconstruction_accepts_fixed_legacy_header_fixtures",
+          )
+          for prefix in core_regressions:
+              assert any(name.startswith(prefix) for name in failed), prefix
+          control_prefixes = (
+              "test_literal_markup_selected_by_the_producer_is_not_stripped",
+              "test_reconstruction_does_not_infer_legacy_headers_from_partial_matches",
+          )
+          controls = [case for case in cases if case.attrib["name"].startswith(control_prefixes)]
+          assert len(controls) == 6, len(controls)
+          assert not any(case.find(tag) is not None for case in controls for tag in ("failure", "error", "skipped"))
+          print(f"Previous production: {len(failed)} assertion failures, {len(cases) - len(failed)} passing cases; all three defects reproduced, six independent controls passed.")
+          print("Assertion failures:", "\n".join(failed))
+          PY
+      - name: Check changed-file style
+        if: ${{ !cancelled() && steps.environment.outcome == 'success' }}
+        run: |
+          files=(
+            unstructured/partition/html/transformations.py
+            unstructured/common/html_table.py
+            unstructured/chunking/dispatch.py
+            test_unstructured/common/test_table_semantic_cells.py
+            test_unstructured/common/test_table_review_regressions.py
+          )
+          result=0
+          uv run --no-sync ruff check "${files[@]}" || result=1
+          if ! uv run --no-sync ruff format --check "${files[@]}"; then
+            uv run --no-sync ruff format --diff "${files[@]}" || true
+            result=1
+          fi
+          git diff --check || result=1
+          exit "$result"
+      - name: Record source and dependency identities
+        if: always()
+        run: |
+          git rev-parse HEAD HEAD^{tree}
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+          git diff --exit-code
+          uv run --no-sync python --version
+          uv run --no-sync ruff --version
+          uv pip freeze > validation-reports/dependencies.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: table-review-regression-validation
+          path: validation-reports/
