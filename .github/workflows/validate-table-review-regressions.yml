@@ -13,13 +13,13 @@ jobs:
     timeout-minutes: 45
     env:
       DO_NOT_TRACK: "1"
-      SOURCE_SHA: b781538a539f1f55c1a37ebfde7a64d8595e7926
-      SOURCE_TREE: 94a906cb90f62d19416facc910a556dfa3d7a06a
+      SOURCE_SHA: ae8436fb2543ea3a0a6f19dd1d6e5045e106fda3
+      SOURCE_TREE: 85b37f40dd257a1879d2169353dd755ab100265e
       BASELINE_SHA: 71eb40faa7c60ddd0c0e5d4f13fdf9b7ee5ed0c7
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: b781538a539f1f55c1a37ebfde7a64d8595e7926
+          ref: ae8436fb2543ea3a0a6f19dd1d6e5045e106fda3
           fetch-depth: 4
           persist-credentials: false
       - name: Verify the exact candidate source
