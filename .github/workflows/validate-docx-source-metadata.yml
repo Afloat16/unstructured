@@ -86,11 +86,25 @@ jobs:
           errors = list(report.iter("error"))
           skipped = list(report.iter("skipped"))
           assert result.returncode == 1, result.returncode
-          assert len(cases) == 14 and len(failures) == 8 and not errors and not skipped, (len(cases), len(failures), len(errors), len(skipped))
-          print("Previous production: 8 assertion failures, 6 passing controls; current production restored.")
+          path_test = "test_imported_source_paths_match_native_metadata_before_and_after_chunking"
+          clearing_test = "test_imported_source_metadata_clears_unavailable_fields_without_mutating_cache"
+          expected_failures = {
+              path_test + "[None-report.docx-filename]",
+              path_test + "[basic-None-filename]",
+              path_test + "[basic-report.docx-filename]",
+              path_test + "[by_title-None-filename]",
+              path_test + "[by_title-report.docx-filename]",
+              clearing_test + "[False-None]",
+              clearing_test + "[True-10]",
+          }
+          actual_failures = {case.attrib["name"] for case in cases if case.find("failure") is not None}
+          assert len(cases) == 14 and len(failures) == 7 and not errors and not skipped, (len(cases), len(failures), len(errors), len(skipped))
+          assert actual_failures == expected_failures, actual_failures
+          print("Previous production: 7 expected assertion failures, 7 passing controls; current production restored.")
           subprocess.run(["git", "diff", "--exit-code"], check=True)
           PY
       - name: Check changed-file style
+        if: always()
         run: |
           uv run --no-sync ruff check unstructured/partition/docx.py test_unstructured/partition/test_docx_html_chunks.py
           uv run --no-sync ruff format --check unstructured/partition/docx.py test_unstructured/partition/test_docx_html_chunks.py
