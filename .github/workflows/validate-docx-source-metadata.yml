@@ -1,0 +1,112 @@
+name: DOCX source metadata validation
+
+'on':
+  push:
+    branches: [validation/20261207-docx-source-metadata]
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DO_NOT_TRACK: "1"
+      SOURCE_SHA: 62c80a9211b09a4bb5382b18b0d60a38b59873c0
+      SOURCE_TREE: 16751e477bf8dd5f7afcdf58b21ee83fe89eab76
+      BASELINE_SHA: dd7dda372361b37128e3a25f85766658a8a718c6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 62c80a9211b09a4bb5382b18b0d60a38b59873c0
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the exact published source
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+          git diff --exit-code
+          mkdir -p validation-reports
+          git rev-parse HEAD HEAD^{tree} > validation-reports/source.txt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: false
+      - name: Install the repository's DOCX test and lint dependencies
+        run: |
+          uv sync --locked --extra docx --group test --group lint
+          bash scripts/ci/install-system-deps.sh --packages-only libmagic-dev
+      - name: Prepare the repository-pinned language model
+        run: |
+          uv run --no-sync python -c "from unstructured.nlp.tokenize import _get_nlp; nlp = _get_nlp(); print(nlp.meta['name'], nlp.meta['version'])"
+      - name: Run the complete DOCX import regression file
+        run: |
+          uv run --no-sync python -m pytest -q test_unstructured/partition/test_docx_html_chunks.py --junitxml=validation-reports/current.xml
+      - name: Confirm all fourteen new cases actually passed
+        run: |
+          uv run --no-sync python - <<'PY'
+          import xml.etree.ElementTree as ET
+
+          report = ET.parse("validation-reports/current.xml").getroot()
+          prefixes = (
+              "test_imported_source_paths_match_native_metadata_before_and_after_chunking",
+              "test_imported_source_metadata_clears_unavailable_fields_without_mutating_cache",
+          )
+          cases = [case for case in report.iter("testcase") if case.attrib["name"].startswith(prefixes)]
+          assert len(cases) == 14, len(cases)
+          assert not any(case.find(tag) is not None for case in cases for tag in ("failure", "error", "skipped"))
+          print("All 14 source metadata regression cases ran and passed.")
+          PY
+      - name: Reproduce the regressions using only the previous production file
+        run: |
+          uv run --no-sync python - <<'PY'
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import xml.etree.ElementTree as ET
+
+          production = Path("unstructured/partition/docx.py")
+          current = production.read_bytes()
+          tests = [
+              "test_unstructured/partition/test_docx_html_chunks.py::test_imported_source_paths_match_native_metadata_before_and_after_chunking",
+              "test_unstructured/partition/test_docx_html_chunks.py::test_imported_source_metadata_clears_unavailable_fields_without_mutating_cache",
+          ]
+          try:
+              production.write_bytes(subprocess.check_output(["git", "show", os.environ["BASELINE_SHA"] + ":" + production.as_posix()]))
+              result = subprocess.run([sys.executable, "-m", "pytest", "-q", *tests, "--junitxml=validation-reports/previous-production.xml"])
+          finally:
+              production.write_bytes(current)
+          report = ET.parse("validation-reports/previous-production.xml").getroot()
+          cases = list(report.iter("testcase"))
+          failures = list(report.iter("failure"))
+          errors = list(report.iter("error"))
+          skipped = list(report.iter("skipped"))
+          assert result.returncode == 1, result.returncode
+          assert len(cases) == 14 and len(failures) == 8 and not errors and not skipped, (len(cases), len(failures), len(errors), len(skipped))
+          print("Previous production: 8 assertion failures, 6 passing controls; current production restored.")
+          subprocess.run(["git", "diff", "--exit-code"], check=True)
+          PY
+      - name: Check changed-file style
+        run: |
+          uv run --no-sync ruff check unstructured/partition/docx.py test_unstructured/partition/test_docx_html_chunks.py
+          uv run --no-sync ruff format --check unstructured/partition/docx.py test_unstructured/partition/test_docx_html_chunks.py
+          git diff --check
+      - name: Record source and dependency identities
+        if: always()
+        run: |
+          git rev-parse HEAD HEAD^{tree}
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+          git diff --exit-code
+          uv run --no-sync python --version
+          uv run --no-sync ruff --version
+          uv pip freeze > validation-reports/dependencies.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: docx-source-metadata-validation
+          path: validation-reports/
